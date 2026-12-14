@@ -88,7 +88,13 @@ Issues found during QA and fixed before the final run:
 - Analytics team table overflow (CSAT column clipped), customer table overflow when the profile panel is open, long model names wrapping in Settings, integrations code snippet clipping, email wrapping in Team and the mobile composer sitting under Netlify’s free-plan badge were all corrected.
 - Large Pain Radar reports exceeded the synchronous Function window; all AI Radar refreshes now run in the Netlify Background Function with persisted progress and polling.
 
-## 3. Manual checks performed
+## 3. Continuous deployment check
+
+- Netlify project `replydesk-819` linked to GitHub `ndiuel/replydesk` (branch `main`, build `npm run build`, publish `dist`, functions `netlify/functions`) via the Netlify GitHub App.
+- Pushing `f0386dd` and `242d4bd` to `main` triggered automatic Netlify production builds. The latest (`6b207e14a735b7b01f4223d5`, commit `242d4bd`, title “Add gitattributes for consistent line endings”) reached `state: ready` and became the published deploy.
+- `GET https://replydesk-819.netlify.app/api/health` after the Git-triggered deploy: `200`, `database: true`, `aiGateway.configured: true`, `runtime: netlify-functions`.
+
+## 4. Manual checks performed
 
 - Health and root page after each deploy.
 - Demo one-click login and email/password login for owner, admin, agent and viewer.
@@ -98,7 +104,7 @@ Issues found during QA and fixed before the final run:
 - Cross-workspace direct API attempts (403 for lists, 404 for scoped records).
 - AI failure path: prior to switching the Radar workload to the Background Function with a fast model, failures surfaced as a clear error and the baseline report stayed available (no fake AI data).
 
-## 4. Not verified live (declared limitations)
+## 5. Not verified live (declared limitations)
 
 - Live WhatsApp Business Cloud API delivery and inbound webhook against Meta (no Meta credentials available). Adapter, signature verification and connection verification logic are implemented and unit-reviewed only by type-check/build.
 - Live email outbound/inbound against Resend (no Resend credentials available). Same caveat.

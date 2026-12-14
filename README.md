@@ -198,6 +198,7 @@ Highlights:
 - **Background Function:** `netlify/functions/scan-background.mts` (enabled by the documented legacy `-background` filename suffix; `config.path = "/jobs/scan"`). Netlify returns `202` immediately; the function analyses conversations in batches of 3 and then rebuilds Pain Radar, writing progress to `scan_jobs` so the UI can poll `/api/pain-radar/scan`. 15-minute execution budget; errors are caught and recorded so the platform does not retry a completed failure.
 - **Scheduled Function:** `netlify/functions/weekly-radar-scheduled.mts` (`config.schedule = "0 5 * * 1"`, Mondays 05:00 UTC on published deploys). Cleans expired sessions and stale invitations, and records a weekly baseline Pain Radar digest snapshot in `audit_logs` for every workspace with conversations. It never spends AI credits and never sends messages.
 - **Frontend hosting:** static Vite build on Netlify CDN, SPA fallback redirect, security headers in `netlify.toml`.
+- **Git-connected continuous deployment:** the Netlify project is linked to `ndiuel/replydesk` (`main`) through the Netlify GitHub App. Pushes to `main` trigger automatic production builds (verified live: commit `242d4bd` was built and published by Netlify as deploy `6b207e14…`, state `ready`). Branches and pull requests get Netlify Deploy Previews with isolated database branches; environment variables are managed in Netlify and scoped to Functions where needed.
 
 ### File / object storage
 - ReplyDesk currently has **no user file uploads or generated media**, so Netlify Blobs is not required. If attachments or exports are added, **Netlify Blobs** (`@netlify/blobs`) is the intended Netlify-native storage; uploaded files should be stored there and referenced by key from Netlify Database, with downloads proxied through a Netlify Function (Blobs has no built-in access control).
@@ -338,6 +339,7 @@ Final run: **99/99 checks passed** — see [docs/TESTING.md](docs/TESTING.md) fo
 Additional QA:
 - Playwright visual QA on desktop (1440×960), dark mode and mobile (390×844): all pages and public chat rendered with **no browser console errors, page errors or failed requests**.
 - Manual responsive review of landing, login, overview, inbox (list + thread + copilot), Pain Radar, customers, analytics, team, integrations, settings and public chat.
+- Continuous deployment check: after linking the Netlify project to `ndiuel/replydesk`, pushing commit `242d4bd` to `main` automatically triggered a Netlify production build that reached `state: ready` and published; `/api/health` on the published URL returned 200 with Database connected and AI Gateway configured.
 
 ---
 
