@@ -18,7 +18,10 @@
     "@netlify/database": "^1.0.0",
     "@netlify/functions": "^4.0.0",
     "@tanstack/react-query": "^5.66.0",
+    "imapflow": "^2.15.0",
     "lucide-react": "^0.468.0",
+    "mailparser": "^3.15.5",
+    "nodemailer": "^10.6.7",
     "openai": "^6.9.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -27,7 +30,9 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@types/mailparser": "^3.9.0",
     "@types/node": "^22.10.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",

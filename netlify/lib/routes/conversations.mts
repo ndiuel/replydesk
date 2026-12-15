@@ -391,7 +391,7 @@ export async function handleConversationRoutes(input: RouteInput): Promise<Respo
         `INSERT INTO messages (conversation_id, workspace_id, sender_type, sender_user_id, content, message_type, delivery_mode, sent_at, metadata)
          VALUES ($1, $2, 'agent', $3, $4, 'text', $5, NOW(), $6::jsonb)
          RETURNING id, sender_type, sender_user_id, content, message_type, delivery_mode, sent_at, metadata`,
-        [conversationId, ctx.workspace.id, ctx.user.id, content, delivery.delivery_mode, JSON.stringify({ provider_message_id: delivery.provider_message_id ?? null, note: delivery.note, channel: channel.channel_type })],
+        [conversationId, ctx.workspace.id, ctx.user.id, content, delivery.delivery_mode, JSON.stringify({ ...(delivery.metadata || {}), provider_message_id: delivery.provider_message_id ?? null, note: delivery.note, channel: channel.channel_type })],
       );
       await client.query(
         `UPDATE conversations

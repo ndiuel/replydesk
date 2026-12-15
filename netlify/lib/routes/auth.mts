@@ -44,7 +44,7 @@ async function createPersonalWorkspace(client: any, userId: string, workspaceNam
       JSON.stringify({ greeting: `Hi there! Welcome to ${workspaceName}. Send us a message and our team will reply here shortly.`, widget_color: "#1E5B4F" }),
       webhookKey,
       JSON.stringify({ inbox: "support@example.com", demo_connector: true }),
-      JSON.stringify({ display_number: "", demo_connector: true }),
+      JSON.stringify({ display_number: "", demo_connector: true, webhook_verify_token: randomBytes(18).toString("hex") }),
     ],
   );
   return workspaceId;

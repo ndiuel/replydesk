@@ -86,4 +86,31 @@ async function snap(page, name, { fullPage = false } = {}) {
   await ctx.close();
 }
 
+// First-run client onboarding & self-serve connector modals (throwaway signup)
+{
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  const stamp = Date.now();
+  await page.goto(`${BASE}/register`, { waitUntil: "domcontentloaded" });
+  await page.fill('input[autocomplete="name"]', "Ada Client");
+  await page.fill('input[autocomplete="organization"]', "Ada's Furniture");
+  await page.fill('input[type="email"]', `ada.client.${stamp}@example.com`);
+  await page.fill('input[type="password"]', "ClientPass123!");
+  await page.click('button[type="submit"]');
+  await page.waitForURL("**/app/overview", { timeout: 30000 });
+  await sleep(2600);
+  await snap(page, "onboarding.jpg");
+  await page.locator('.onboarding-step a[href*="connect=whatsapp"]').first().click();
+  await page.waitForSelector(".modal-card");
+  await sleep(700);
+  await snap(page, "connect-whatsapp.jpg");
+  await page.locator(".modal-head .icon-btn").click();
+  await sleep(350);
+  await page.getByRole("button", { name: /Connect Gmail/i }).first().click();
+  await page.waitForSelector(".modal-card");
+  await sleep(500);
+  await snap(page, "connect-gmail.jpg");
+  await ctx.close();
+}
+
 await browser.close();

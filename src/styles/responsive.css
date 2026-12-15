@@ -77,6 +77,9 @@
 }
 
 @media (max-width: 1120px) {
+  .onboarding-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .overview-grid-2,
   .overview-grid-radar,
   .radar-top-grid,
@@ -664,6 +667,9 @@
   }
   .connector-webhook code {
     max-width: 170px;
+  }
+  .connect-copy-grid {
+    grid-template-columns: 1fr;
   }
   .modal-foot .btn {
     flex: 1 1 auto;

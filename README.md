@@ -60,10 +60,13 @@ Built for **Netlify Unwrapped 2026 — Week 2: Work Tools**.
 - Passwords hashed with **scrypt** + per-user salt. Sessions use random 256-bit tokens stored hashed in Netlify Database and delivered in `HttpOnly`, `SameSite=Lax`, `Secure` cookies. Same-origin checks on mutating requests.
 - Integration secrets are never stored in the database or returned by the API — only Netlify environment variable names are referenced.
 
-### Integrations & channels
+### Integrations & channels — built for non-technical clients
 - **Website live chat — genuinely working live channel.** Shareable link (`/chat/:key`) and a dependency-free popup widget (`/embed.js`). A customer message creates a real conversation, customer and inbound message in Netlify Database; an agent reply appears in the customer’s chat via polling.
-- **WhatsApp Business Cloud API adapter** and **Email (Resend) adapter** are implemented behind a channel adapter interface. Both start in a clearly labelled **demo mode** with simulated delivery; they switch to live delivery only after provider credentials are added to Netlify and verified in the UI. See [§5](#5-integrations-what-genuinely-works).
-- No fake “connected” state. Seeded conversations are marked `Demo data`; simulated replies carry a `Simulated delivery` label in the thread, composer and API metadata.
+- **Self-serve WhatsApp and Gmail setup inside ReplyDesk.** New signups never see Netlify or environment variables. A first-run checklist on Overview offers three steps: copy the live chat link, **Connect WhatsApp**, **Connect Gmail**. Each opens a guided modal with copy buttons and plain-language instructions:
+  - **WhatsApp Business:** ReplyDesk shows the workspace’s unique Callback URL and Verify token for Meta, collects the Phone number ID, permanent access token and App secret, **verifies them with Meta before saving**, encrypts them (AES-256-GCM) per workspace, and switches the connector live. Inbound webhooks are signature-verified with that workspace’s app secret; replies use its token.
+  - **Gmail / Google Workspace:** a 3-step guide helps the client create a Google App Password; ReplyDesk checks the mailbox over IMAP before saving it encrypted, imports up to 30 recent inbox messages through a Netlify Background Function, keeps syncing every 5 minutes via a Netlify Scheduled Function, and sends replies through Gmail SMTP in the same thread.
+- **Demo mode until connected.** Seeded and new-workspace connectors start clearly labelled **Demo mode** with simulated delivery. No fake “connected” state exists: seeded conversations are marked `Demo data`; simulated replies carry a `Simulated delivery` label in the thread, composer and API metadata. Legacy environment-variable connectors remain supported server-side for existing deployments.
+- See [§7](#7-integrations-what-genuinely-works) for exact provider requirements and what is verified live.
 
 ---
 
@@ -77,7 +80,11 @@ Built for **Netlify Unwrapped 2026 — Week 2: Work Tools**.
 |---|---|
 | ![Overview](docs/screenshots/overview.jpg) | ![Live chat](docs/screenshots/public-chat.jpg) |
 
-Additional visual QA captures were taken in light mode, dark mode and mobile viewports (390 × 844).
+| First-run client onboarding | Guided Gmail connection |
+|---|---|
+| ![Onboarding](docs/screenshots/onboarding.jpg) | ![Connect Gmail](docs/screenshots/connect-gmail.jpg) |
+
+Additional visual QA captures were taken in light mode, dark mode and mobile viewports (390 × 844). Submission-ready primitive explainers are in [`docs/submission/netlify-ai-gateway.png`](docs/submission/netlify-ai-gateway.png) and [`docs/submission/netlify-database.png`](docs/submission/netlify-database.png).
 
 ---
 
@@ -132,7 +139,9 @@ netlify/
   functions/
     api.mts                    Sync API router (/api/*)
     scan-background.mts        Background AI scan (/jobs/scan)
+    email-sync-background.mts  Background Gmail import/sync (/jobs/email-sync)
     weekly-radar-scheduled.mts Monday 05:00 UTC scheduled maintenance + digest
+    email-sync-scheduled.mts   Every-5-minutes incremental Gmail sync
   lib/
     router.mts                 Route dispatch, health, CSRF/origin guard, webhooks
     routes/                    auth, overview/analytics, conversations, customers, radar, team, integrations, settings, public chat
@@ -143,10 +152,16 @@ netlify/
     radar.mts                  Radar loading, baseline analytics, AI report grounding/persistence
     analysis.mts               Analyze one conversation + persist insight
     channels.mts               Channel delivery adapters + WhatsApp/email webhook handlers
+    inbound.mts                Normalizes inbound messages into conversations/customers
+    gmail.mts                  Gmail App Password verification, IMAP import, SMTP replies
+    crypto.mts                 AES-256-GCM credential vault (CONNECTOR_ENCRYPTION_KEY)
+    channel-credentials.mts    Per-workspace encrypted credential store helpers
+    email-sync-job.mts         Background Gmail sync job
     scan.mts                   Background scan orchestration + scan_jobs progress
   database/migrations/
     20261214000100_init_schema.sql
     20261214000200_seed_demo_workspace.sql
+    20261215000100_channel_credentials.sql
 public/
   favicon.svg, embed.js        Popup chat launcher widget
 scripts/
@@ -158,12 +173,13 @@ netlify.toml                   Build, functions bundler, headers, SPA redirect
 
 ### Data model (Netlify Database / PostgreSQL)
 
-`users`, `workspaces`, `workspace_members`, `sessions`, `invitations`, `channels`, `customers`, `conversations`, `messages`, `conversation_insights`, `internal_notes`, `pain_points`, `radar_reports`, `audit_logs`, `ai_runs`, `scan_jobs`.
+`users`, `workspaces`, `workspace_members`, `sessions`, `invitations`, `channels`, `channel_credentials`, `customers`, `conversations`, `messages`, `conversation_insights`, `internal_notes`, `pain_points`, `radar_reports`, `audit_logs`, `ai_runs`, `scan_jobs`.
 
 Highlights:
 - Foreign keys, check constraints (status, priority, role, sentiment, urgency, severity, trend), unique constraints (membership, invite token, conversation insight, radar report per workspace/range, pain point per workspace/range/key).
 - Indexes for workspace/date inbox queries, customer lookups, unread/status filters, insight lookups by pain key and `scan_jobs` by workspace.
 - `conversations.public_token` (random UUID) authorizes only the corresponding public live-chat thread — internal notes and other conversations are never exposed.
+- `channel_credentials` stores per-workspace connector secrets as AES-256-GCM ciphertext (`v1.<iv>.<tag>.<ciphertext>`), keyed by `channel_id` and scoped by `workspace_id`. The key exists only in the Netlify Functions environment; no API returns the ciphertext or plaintext. `channels.config` holds routing metadata only (phone number ID, Gmail address, sync timestamps, encrypted-at-rest status).
 - Migrations are plain SQL under `netlify/database/migrations` and are applied automatically by Netlify on production deploys and deploy previews (each preview gets its own database branch).
 - Schema changes are made only through new migration files. Never run `drizzle-kit push` or ad-hoc DDL against hosted databases.
 
@@ -195,8 +211,12 @@ Highlights:
 
 ### Netlify Functions
 - **Synchronous API:** one v2 function (`netlify/functions/api.mts`) with `config.path = "/api/*"`, plus explicit webhook routes (`/api/webhooks/whatsapp`, `/api/webhooks/email`) that read the raw body for signature verification.
-- **Background Function:** `netlify/functions/scan-background.mts` (enabled by the documented legacy `-background` filename suffix; `config.path = "/jobs/scan"`). Netlify returns `202` immediately; the function analyses conversations in batches of 3 and then rebuilds Pain Radar, writing progress to `scan_jobs` so the UI can poll `/api/pain-radar/scan`. 15-minute execution budget; errors are caught and recorded so the platform does not retry a completed failure.
-- **Scheduled Function:** `netlify/functions/weekly-radar-scheduled.mts` (`config.schedule = "0 5 * * 1"`, Mondays 05:00 UTC on published deploys). Cleans expired sessions and stale invitations, and records a weekly baseline Pain Radar digest snapshot in `audit_logs` for every workspace with conversations. It never spends AI credits and never sends messages.
+- **Background Functions:** enabled by the documented legacy `-background` filename suffix.
+  - `scan-background.mts` → `/jobs/scan`: Netlify returns `202` immediately; analyses conversations in batches of 3, rebuilds Pain Radar, writes progress to `scan_jobs` (UI polls `/api/pain-radar/scan`). 15-minute budget; errors are caught and recorded so the platform does not retry a completed failure.
+  - `email-sync-background.mts` → `/jobs/email-sync`: imports/syncs up to 30 recent inbox messages for a connected Gmail mailbox after the client connects it or clicks “Sync now”.
+- **Scheduled Functions:**
+  - `weekly-radar-scheduled.mts` (`"0 5 * * 1"`, Mondays 05:00 UTC): cleans expired sessions and stale invitations and records a weekly baseline Pain Radar digest snapshot in `audit_logs` for every workspace with conversations. Never spends AI credits and never sends messages.
+  - `email-sync-scheduled.mts` (`"*/5 * * * *"`, every 5 minutes on published deploys): incrementally syncs connected Gmail mailboxes over IMAP, deduplicating by RFC Message-ID, up to 6 channels per run.
 - **Frontend hosting:** static Vite build on Netlify CDN, SPA fallback redirect, security headers in `netlify.toml`.
 - **Git-connected continuous deployment:** the Netlify project is linked to `ndiuel/replydesk` (`main`) through the Netlify GitHub App. Pushes to `main` trigger automatic production builds (verified live: commit `242d4bd` was built and published by Netlify as deploy `6b207e14…`, state `ready`). Branches and pull requests get Netlify Deploy Previews with isolated database branches; environment variables are managed in Netlify and scoped to Functions where needed.
 
@@ -229,12 +249,15 @@ Highlights:
 | Channel | Current state | What works / what is required |
 |---|---|---|
 | **Website live chat** | **Live / working** on the demo workspace and every new workspace | Public chat page `/chat/:key`; popup widget `/embed.js`; inbound customer messages create/update conversations and customers in Netlify Database; agent replies are saved with `delivery_mode = 'live'` and appear in the customer thread via polling. Resolved threads reopen automatically when the customer writes again. |
-| **WhatsApp Business** | **Demo connector** in the seeded/demo workspace and new workspaces | Inbound webhook (`GET/POST /api/webhooks/whatsapp`) and Graph API outbound adapter are implemented with signature verification. To go live: set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN` (optional `WHATSAPP_API_VERSION`) in Netlify (Functions scope), redeploy, then verify the Phone number ID in **Integrations → WhatsApp**. Free-form replies are subject to Meta’s 24-hour customer-service window. No live credentials were available for this build, so live delivery was not tested against Meta. |
-| **Email** | **Demo connector** in the seeded/demo workspace and new workspaces | Outbound via Resend (`POST https://api.resend.com/emails`) and inbound signed JSON webhook (`POST /api/webhooks/email`, header `x-replydesk-secret`) are implemented. To go live: set `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_WEBHOOK_SECRET` (optional `EMAIL_INBOUND_ADDRESS`) in Netlify, redeploy, then verify the inbound address in **Integrations → Email**. The inbound provider must be configured to POST `{ from, to, subject, text|html }` to the webhook URL. No live credentials were available, so live email was not tested against Resend. |
+| **WhatsApp Business** | **Demo mode until connected; self-serve connect inside ReplyDesk** on the demo workspace and every new workspace | Owner/Admin clicks **Connect WhatsApp** in Integrations (or the onboarding checklist). The modal provides the workspace’s unique Callback URL and Verify token to paste into the client’s Meta app webhook, then collects Phone number ID, permanent access token and App secret. ReplyDesk calls Meta Graph API to **verify the credentials before saving them encrypted per workspace**, registers the number and subscribes the channel; inbound webhooks are verified with that workspace’s app secret and outbound replies use its token. One WhatsApp number cannot be claimed by two workspaces. Free-form replies are subject to Meta’s 24-hour customer-service window. Requires the client to have a Meta Business account and a WhatsApp app. Live success against Meta was not tested because no real Meta credentials were available; invalid-credential, verification-token, handshake and vault paths were tested. |
+| **Gmail / Google Workspace** | **Demo mode until connected; self-serve connect inside ReplyDesk** on the demo workspace and every new workspace | Owner/Admin clicks **Connect Gmail**, follows a 3-step in-app guide (2-Step Verification → create Google App Password → paste address + App Password). ReplyDesk verifies the mailbox over IMAP before saving the App Password encrypted per workspace. A Background Function imports up to 30 recent INBOX messages; a Scheduled Function syncs every 5 minutes; replies are sent over Gmail SMTP with `In-Reply-To` headers so they stay in the Gmail thread; Disconnect deletes credentials. App Passwords require 2-Step Verification and may be disabled by some Workspace admins. No real Gmail credentials were available, so successful live IMAP/SMTP delivery was not tested; invalid-credential handling, UI flow, vault roundtrip and background-job trigger were tested. |
+| **Legacy email (Resend / signed JSON webhook)** | Optional server-side adapter for self-hosted deployments | Still supported via `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_WEBHOOK_SECRET`, `EMAIL_INBOUND_ADDRESS` env vars, with signed generic JSON inbound contract; no longer shown as the primary client flow. |
 | **Team invitations** | Working in-app | Creates a secure token link that Owners/Admins copy and share; no email is sent by ReplyDesk. |
 | **AI** | Working via Netlify AI Gateway | Verified live on the production deployment (analysis, suggestion, rewriting, 30d/7d Pain Radar). |
 
-If a provider rejects a live send, the API returns a clear error and the message is not saved as delivered. In demo mode the thread and composer openly display **Simulated delivery**.
+If a provider rejects a live send, the API returns a clear error and the message is not saved as delivered. In demo mode the thread and composer openly display **Simulated delivery**. Connector secrets are never returned by any API and are never stored in plaintext in Netlify Database.
+
+**Client onboarding flow:** sign up → Overview shows a three-step checklist (live chat link, Connect WhatsApp, Connect Gmail) → clicking Connect opens the guided modal directly on Integrations → after verification the card switches to Live and the workspace starts receiving messages. Owners/Admins manage connections; Agents and Viewers see status only (API returns `403` for connector changes).
 
 ---
 
@@ -268,7 +291,8 @@ All routes are served by `netlify/functions/api.mts` under `/api`. Authenticated
 | Pain Radar | `GET /api/pain-radar?range=`, `GET /api/pain-radar/scan` (job status), `POST /api/pain-radar/refresh` (returns `409 use_background_scan` — refreshes run through the Background Function) |
 | Background job | `POST /jobs/scan` `{ ranges: ["30d","7d", …] }` → `202`, progress via `GET /api/pain-radar/scan` |
 | Team | `GET /api/team`, `POST /api/team/invite`, `PATCH/DELETE /api/team/members/:membershipId`, `DELETE /api/team/invitations/:id` |
-| Integrations | `GET /api/integrations`, `POST /api/integrations/channels`, `PATCH /api/integrations/channels/:id` |
+| Integrations | `GET /api/integrations`, `POST /api/integrations/channels`, `PATCH /api/integrations/channels/:id` (`action: verify_connect` for WhatsApp, `connect_gmail`, `use_demo`, or website name/greeting) |
+| Connector/background jobs | `POST /jobs/email-sync` `{ channelId }` → `202` (Background Function, Gmail import/sync) |
 | Settings | `GET /api/settings`, `PATCH /api/settings/workspace`, `PATCH /api/settings/profile`, `POST /api/settings/password`, `GET /api/system/status` |
 | Public chat | `GET /api/public/chat/:key`, `POST /api/public/chat/:key/session`, `GET /api/public/chat/:key/thread/:token`, `POST …/messages` |
 | Webhooks | `GET/POST /api/webhooks/whatsapp`, `POST /api/webhooks/email` |
@@ -307,17 +331,18 @@ BASE_URL=https://your-site.netlify.app node scripts/smoke-test.mjs
 node scripts/visual-qa.mjs           # requires playwright-core + a local Chromium/Chrome (CHROME_PATH optional)
 ```
 
-### Environment variables
+### Environment variables (platform-level only — clients never touch these)
 
-Nothing is required to run the demo. Netlify’s AI Gateway injects AI credentials automatically in Functions on credit-based plans.
+Nothing is required to run the demo or website live chat. Netlify’s AI Gateway injects AI credentials automatically in Functions on credit-based plans. Clients connect WhatsApp and Gmail from inside ReplyDesk; their connector secrets are encrypted and stored per workspace, not in these variables.
 
 | Variable | Purpose |
 |---|---|
+| `CONNECTOR_ENCRYPTION_KEY` | **Required for self-serve connectors.** 32-byte hex or base64 key used for AES-256-GCM encryption of per-workspace WhatsApp/Gmail credentials. Set in the Netlify project environment (Functions scope). Losing or changing this key makes existing connector credentials unreadable until clients reconnect. |
 | `AI_MODEL` / `AI_ANALYSIS_MODEL` / `AI_RADAR_MODEL` | Optional AI model overrides (defaults: `gpt-4.1-mini` / `gpt-4o-mini`) |
-| `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_API_VERSION` | Optional live WhatsApp Business Cloud API connector |
-| `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_WEBHOOK_SECRET`, `EMAIL_INBOUND_ADDRESS` | Optional live email connector |
+| `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_API_VERSION` | Legacy single-tenant fallback only; not needed when clients connect in-app. `WHATSAPP_API_VERSION` (default `v21.0`) is still used for in-app verification and sending. |
+| `RESEND_API_KEY`, `EMAIL_FROM`, `EMAIL_WEBHOOK_SECRET`, `EMAIL_INBOUND_ADDRESS` | Legacy Resend forwarding adapter only; new clients use the in-app Gmail connector. |
 
-Set them in **Netlify → Project configuration → Environment variables** with the **Functions** scope, then redeploy. Never commit secrets. See `.env.example`.
+Set platform variables in **Netlify → Project configuration → Environment variables** with the **Functions** scope, then redeploy. Never commit secrets. See `.env.example`.
 
 ---
 
@@ -325,7 +350,7 @@ Set them in **Netlify → Project configuration → Environment variables** with
 
 The production deployment at `https://replydesk-819.netlify.app` was tested end-to-end with `scripts/smoke-test.mjs` (real HTTP requests, real cookies, real Netlify Database, real AI Gateway, real Background Function).
 
-Final run: **99/99 checks passed** — see [docs/TESTING.md](docs/TESTING.md) for the full breakdown and logs. Coverage includes:
+Final run: **99/99 API checks passed** plus **19/19 self-serve connector checks passed** (118 total) — see [docs/TESTING.md](docs/TESTING.md) for the full breakdown. Coverage includes:
 
 - Health: Database connected, AI Gateway configured, landing page and `embed.js` served.
 - Demo read models: overview (30d metrics, deltas, recent threads), analytics (KPIs, team, heatmap, CSAT, channel performance), 36 seeded conversations, channel/priority/search/unread filters, counts, 16 customers and profile history, conversation detail with notes/agents/insight.
@@ -335,6 +360,7 @@ Final run: **99/99 checks passed** — see [docs/TESTING.md](docs/TESTING.md) fo
 - Background Function on a new workspace: 202 accepted, job completes, AI Radar report persisted with grounded evidence, actions and questions.
 - Team, invites & isolation: invite creation/acceptance, single-use token, agent limits, agent cannot access invite tokens, owner protection, member removal and access loss, cross-workspace 403/404 checks, viewer read-only checks.
 - Background AI scan on demo data: 202 accepted, progress polling, completion, AI-grouped Pain Radar for 30d & 7d, delivery issue with evidence, requested items, emerging needs, actions, overview AI insights, Inbox category filter.
+- Connector suite: encrypted vault readiness, WhatsApp per-workspace verify-token handshake (200 challenge / 403 invalid), invalid-credential handling for Meta and Gmail over the real provider endpoints, secrets never returned, failed connections stay in demo mode, Gmail sync job trigger accepted, agent role receives 403 for connector changes.
 
 Additional QA:
 - Playwright visual QA on desktop (1440×960), dark mode and mobile (390×844): all pages and public chat rendered with **no browser console errors, page errors or failed requests**.
@@ -345,11 +371,13 @@ Additional QA:
 
 ## 12. Known limitations & honest notes
 
-- **Live WhatsApp and email delivery are implemented but unverified against the providers**, because no Meta/Resend credentials were available during the build. Both connectors remain in demo mode and are labelled as such throughout the product.
+- **WhatsApp and Gmail connect flows are built in-app, but successful live provider delivery is unverified** because no real Meta or Gmail credentials were available during the build. Invalid credentials are rejected cleanly and tested; the encrypted vault, verify-token handshake, role restrictions and job triggers are tested. In demo mode both connectors are labelled as such throughout the product.
+- **WhatsApp is guided setup, not yet Meta Embedded Signup.** A client still needs a Meta Business account and a WhatsApp app in Meta for Developers, and must paste three values (ReplyDesk supplies the callback URL and verify token). True one-click Embedded Signup requires ReplyDesk to operate a Meta Tech Provider app with app review/business verification.
+- **Gmail uses an App Password (IMAP + SMTP), not Google OAuth.** It works with consumer Gmail and most Google Workspace accounts after turning on 2-Step Verification, but Google App Passwords may be blocked by Workspace admins or Advanced Protection. Replies are sent through Gmail SMTP and threaded with `In-Reply-To`; imported messages are read from the INBOX (latest 30 on first import, then re-checked every 5 minutes) rather than full Gmail history or labels. Google OAuth with `gmail.readonly` / `gmail.send` and Pub/Sub push would be the next upgrade for true one-click consent and full-folder sync.
 - **AI relies on Netlify AI Gateway credits.** On the credit-based Free plan the team has 300 credits/month with a hard limit; heavy scanning or many AI calls could exhaust credits and pause the project until the next cycle. The UI reports AI failures instead of faking results, and the deterministic baseline remains available.
 - **AI outputs can be imperfect.** Conversation classification and recommended actions are model-generated suggestions; response validation, grounding and human review (nothing is auto-sent) reduce the risk but do not eliminate it. The Pain Radar AI enrichment runs through the Background Function for reliability.
 - **No file attachments / uploads.** Email attachments, chat files and media messages are not supported. Netlify Blobs is the recommended next step for file storage.
-- **No real-time websockets.** Inbox counts refresh on navigation/mutation/polling (45 s), and the public chat polls the thread every 3.5 s. This keeps the app inside Netlify Functions with no extra realtime service.
+- **No real-time websockets.** Inbox counts refresh on navigation/mutation/polling (45 s), the public chat polls the thread every 3.5 s, and Gmail mailboxes are checked every 5 minutes or via “Sync now”. WhatsApp webhooks and website chat messages arrive immediately. This keeps the app inside Netlify Functions with no extra realtime service.
 - **CSAT is seeded for demo resolved conversations**; there is no customer-facing rating prompt after a live chat is resolved yet.
 - **Basic abuse protection only.** Public chat endpoints use per-instance burst limiting plus database caps (sessions per email per 10 minutes, messages per minute per thread). For production scale, add Netlify rate-limiting rules or a durable limiter. AI-calling endpoints require authenticated non-viewer workspace membership.
 - **Authentication scope.** Email/password sessions only — no OAuth/SSO, email verification or self-service password reset. Invite links are copied manually because ReplyDesk does not send email.

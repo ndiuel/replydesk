@@ -305,6 +305,14 @@ export default function SettingsPage() {
                 <span className={`system-badge ${system.aiConfigured ? "is-ok" : "is-warn"}`}>{system.aiConfigured ? "Ready" : "Unavailable"}</span>
               </div>
               <div className="system-row">
+                <span className="system-icon"><ShieldCheck size={16} /></span>
+                <div>
+                  <strong>Connector credential vault</strong>
+                  <span>{system.connectorsReady ? "Ready · WhatsApp and Gmail credentials are encrypted per workspace (AES-256-GCM)" : "Not configured on this deployment yet"}</span>
+                </div>
+                <span className={`system-badge ${system.connectorsReady ? "is-ok" : "is-warn"}`}>{system.connectorsReady ? "Ready" : "Unavailable"}</span>
+              </div>
+              <div className="system-row">
                 <span className="system-icon"><Database size={16} /></span>
                 <div>
                   <strong>Netlify Database</strong>

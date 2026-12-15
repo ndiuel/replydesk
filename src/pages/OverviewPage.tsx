@@ -5,9 +5,14 @@ import {
   ArrowRight,
   ArrowUpRight,
   Bot,
+  Check,
   CircleCheck,
   Clock3,
+  Copy,
+  Globe,
   Inbox,
+  Mail,
+  MessageCircle,
   MessageSquareText,
   Radar,
   Smile,
@@ -17,6 +22,7 @@ import {
 import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, PieChart, Pie, Cell } from "recharts";
 import { api, errorMessage } from "../lib/api";
 import { useAuth } from "../context/AuthContext";
+import { useToast } from "../context/ToastContext";
 import { Avatar, ChannelTag, EmptyState, ErrorState, LoadingBlock, PriorityBadge, StatDelta, StatusPill, TrendBadge } from "../components/ui";
 import { CHANNEL_COLORS, ChartEmpty, ChartLegend, ChartTooltip, chartAxisProps, chartGridProps } from "../components/charts";
 import { channelLabel, formatDateTime, formatMinutes, formatNumber, formatRelative, formatShortDate, truncate } from "../lib/format";
@@ -36,7 +42,8 @@ function greetingWord(): string {
 }
 
 export default function OverviewPage() {
-  const { user, workspace } = useAuth();
+  const { user, workspace, workspaceId } = useAuth();
+  const { toast } = useToast();
   const navigate = useNavigate();
   const [range, setRange] = useState("30d");
 
@@ -45,6 +52,25 @@ export default function OverviewPage() {
     queryFn: () => api(`/overview?range=${range}`),
     enabled: Boolean(workspace),
   });
+
+  const isFreshWorkspace = overviewQuery.data?.stats?.total === 0;
+  const onboardingQuery = useQuery<any>({
+    queryKey: ["integrations", workspaceId],
+    queryFn: () => api("/integrations"),
+    enabled: Boolean(workspaceId) && isFreshWorkspace,
+  });
+  const onboardingChannels: any[] = onboardingQuery.data?.channels ?? [];
+  const liveChatChannel = onboardingChannels.find((c) => c.channel_type === "website");
+  const waChannel = onboardingChannels.find((c) => c.channel_type === "whatsapp");
+  const emailChannel = onboardingChannels.find((c) => c.channel_type === "email");
+  const copyChatLink = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      toast("Live chat link copied to clipboard.", "success");
+    } catch {
+      toast("Couldn't copy automatically — open Integrations to copy the link.", "error");
+    }
+  };
 
   const data = overviewQuery.data;
   const series = data?.series ?? [];
@@ -173,15 +199,55 @@ export default function OverviewPage() {
       </div>
 
       {(stats.total ?? 0) === 0 && (
-        <div className="onboarding-card">
-          <div className="onboarding-icon"><Sparkles size={22} /></div>
-          <div className="onboarding-text">
-            <h2>Your workspace is live — now bring in the first conversation.</h2>
-            <p>Share your live chat link with customers or send a test message to see ReplyDesk in action. Pain Radar and AI insights switch on as soon as conversations arrive.</p>
+        <div className="onboarding-card onboarding-setup">
+          <div className="onboarding-setup-head">
+            <div className="onboarding-icon"><Sparkles size={22} /></div>
+            <div className="onboarding-text">
+              <h2>Your workspace is ready. Let's bring in your first conversations.</h2>
+              <p>Live chat works immediately. Connect WhatsApp and Gmail in a few clicks — no technical setup — and every message lands in this Inbox with AI and Pain Radar switched on.</p>
+            </div>
           </div>
-          <div className="onboarding-actions">
-            <Link to="/app/integrations" className="btn btn-primary"><Radar size={15} /> Get your chat link</Link>
-            <Link to="/app/inbox" className="btn btn-secondary">Open inbox</Link>
+          <div className="onboarding-steps">
+            <div className="onboarding-step is-done">
+              <span className="onboarding-step-icon"><Check size={16} /></span>
+              <div className="onboarding-step-body">
+                <strong>Website live chat is live</strong>
+                <p>Share your chat link or add the popup widget to your site.</p>
+                <div className="onboarding-step-actions">
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => liveChatChannel?.public_url && copyChatLink(liveChatChannel.public_url)} disabled={!liveChatChannel?.public_url}>
+                    <Copy size={13} /> Copy chat link
+                  </button>
+                  {liveChatChannel?.public_url && <a className="btn btn-ghost btn-sm" href={liveChatChannel.public_url} target="_blank" rel="noreferrer"><Globe size={13} /> Open chat</a>}
+                </div>
+              </div>
+            </div>
+            <div className={`onboarding-step ${waChannel?.connection_status === "connected" ? "is-done" : ""}`}>
+              <span className="onboarding-step-icon">{waChannel?.connection_status === "connected" ? <Check size={16} /> : <MessageCircle size={16} />}</span>
+              <div className="onboarding-step-body">
+                <strong>{waChannel?.connection_status === "connected" ? "WhatsApp is connected" : "Connect WhatsApp Business"}</strong>
+                <p>{waChannel?.connection_status === "connected" ? `${waChannel.name} is sending and receiving live messages.` : "Guided setup inside ReplyDesk. Have your Meta Business account ready — we verify it with Meta for you."}</p>
+                {waChannel?.connection_status !== "connected" && (
+                  <Link to="/app/integrations?connect=whatsapp" className="btn btn-primary btn-sm"><MessageCircle size={14} /> Connect WhatsApp</Link>
+                )}
+              </div>
+            </div>
+            <div className={`onboarding-step ${emailChannel?.connection_status === "connected" && emailChannel?.config?.provider === "gmail" ? "is-done" : ""}`}>
+              <span className="onboarding-step-icon">{emailChannel?.connection_status === "connected" && emailChannel?.config?.provider === "gmail" ? <Check size={16} /> : <Mail size={16} />}</span>
+              <div className="onboarding-step-body">
+                <strong>{emailChannel?.connection_status === "connected" && emailChannel?.config?.provider === "gmail" ? "Gmail is connected" : "Connect Gmail or Google Workspace"}</strong>
+                <p>{emailChannel?.connection_status === "connected" && emailChannel?.config?.provider === "gmail" ? `${emailChannel.config.gmail_email || emailChannel.name} is syncing inbox mail and sending replies.` : "Use a Google App Password — we guide you through it and import recent inbox messages automatically."}</p>
+                {!(emailChannel?.connection_status === "connected" && emailChannel?.config?.provider === "gmail") && (
+                  <Link to="/app/integrations?connect=gmail" className="btn btn-primary btn-sm"><Mail size={14} /> Connect Gmail</Link>
+                )}
+              </div>
+            </div>
+          </div>
+          <div className="onboarding-setup-foot">
+            <span><CircleCheck size={14} /> Tip: open your live chat link and send a test message to watch it appear in the Inbox.</span>
+            <div className="onboarding-actions">
+              <Link to="/app/inbox" className="btn btn-secondary btn-sm">Open Inbox</Link>
+              <Link to="/app/integrations" className="btn btn-ghost btn-sm">All integrations</Link>
+            </div>
           </div>
         </div>
       )}

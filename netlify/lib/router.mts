@@ -62,9 +62,18 @@ async function route(req: Request): Promise<Response> {
     const mode = url.searchParams.get("hub.mode");
     const token = url.searchParams.get("hub.verify_token") || "";
     const challenge = url.searchParams.get("hub.challenge") || "";
+    if (mode !== "subscribe" || token.length < 8) throw new ApiError(403, "verification_failed", "Webhook verification failed.");
     const expected = process.env.WHATSAPP_VERIFY_TOKEN || "";
-    if (!expected) throw new ApiError(503, "webhook_not_configured", "WhatsApp webhook verification is not configured.");
-    if (mode === "subscribe" && token && safeEqual(token, expected)) {
+    let verified = Boolean(expected) && safeEqual(token, expected);
+    if (!verified) {
+      // Self-serve channels get a unique verification token shown in Integrations → WhatsApp.
+      const channel = await queryOne(
+        `SELECT id FROM channels WHERE channel_type = 'whatsapp' AND config->>'webhook_verify_token' = $1 LIMIT 1`,
+        [token],
+      );
+      verified = Boolean(channel);
+    }
+    if (verified) {
       return new Response(challenge, { status: 200, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
     }
     throw new ApiError(403, "verification_failed", "Webhook verification failed.");

@@ -1,8 +1,9 @@
 # ReplyDesk — Testing Report
 
 **Target:** https://replydesk-819.netlify.app (production deploy, Netlify Functions + Netlify Database + Netlify AI Gateway)
-**Last smoke run:** 2026-12-14T23:20:03Z (2026-12-15 00:20 WAT)
-**Result:** **99 / 99 checks passed** — 0 failed
+**Last API smoke run:** 2026-12-15T01:20:35Z · **99 / 99 checks passed**
+**Self-serve connector tests:** **19 / 19 checks passed**
+**Total automated checks:** **118 / 118 passed** — 0 failed
 
 ## 1. Automated end-to-end API test
 
@@ -72,7 +73,31 @@ PASS  Inbox category filter unlocks with AI insights — 7 Delivery threads
 
 General enquiries (e.g. gift wrapping, return-policy question) are excluded from issue groups; the summary narrative is recomputed from the validated counts.
 
-## 2. Browser / visual QA
+## 2. Self-serve connector tests
+
+Script: [`scripts/connector-test.mjs`](../scripts/connector-test.mjs) — **19 / 19 passed**
+
+```bash
+BASE_URL=https://replydesk-819.netlify.app node scripts/connector-test.mjs
+```
+
+These tests cover the non-technical client connection experience without requiring real Meta or Gmail credentials:
+
+- New workspace starts with WhatsApp + email channels in demo mode.
+- Encrypted connector vault is ready in production (`CONNECTOR_ENCRYPTION_KEY` configured in Netlify; AES-256-GCM roundtrip + tamper rejection verified locally).
+- WhatsApp verify token is generated per workspace, returned only to Owners/Admins, stripped from channel config, and stable across requests.
+- Meta webhook handshake echoes the challenge with the workspace’s per-channel verify token; invalid token returns 403; unknown/unsigned webhooks are acknowledged with 200 and create no data.
+- Invalid WhatsApp input rejected with 400 before any network call.
+- Fake WhatsApp credentials rejected by Meta cleanly (`400 whatsapp_verification_failed`); channel stays in demo mode and secrets are not returned.
+- Fake Gmail App Password rejected by Gmail cleanly (`400 gmail_auth_failed`) with an explanation about 2-Step Verification / App Passwords; channel stays in demo mode.
+- No submitted secrets appear anywhere in the Integrations API response.
+- Gmail background sync endpoint accepts a trigger with `202`.
+- Agents (non-admin role) receive `403` when trying to change connector settings.
+- `settings/profile/theme`, onboarding checklist deep links (`?connect=whatsapp|gmail`) and the mobile layouts are covered by browser QA below.
+
+**Not live-tested:** successful Meta Graph API verification/message delivery with real WhatsApp credentials, and successful Gmail IMAP login/import/SMTP send with a real Google App Password. Those require real provider accounts. Failure paths, vault encryption, verification-token handshake, webhook signature logic, role restrictions, job triggers and the full UI flow were tested.
+
+## 3. Browser / visual QA
 
 Script: [`scripts/visual-qa.mjs`](../scripts/visual-qa.mjs) (`playwright-core`, Chromium headless)
 
@@ -82,19 +107,29 @@ Script: [`scripts/visual-qa.mjs`](../scripts/visual-qa.mjs) (`playwright-core`, 
 | Desktop dark (prefers-color-scheme: dark) — landing, overview, Pain Radar, inbox | Rendered correctly with dark tokens; no errors |
 | Mobile (390 × 844, touch, DPR 2) — landing, login, overview, inbox list, thread + composer, Pain Radar | Rendered correctly; three-panel Inbox switches to list ↔ thread; mobile drawer/copilot; composer clears the Netlify badge |
 
+Additional browser check — **first-run client onboarding & self-serve connectors** (1440 × 960, Playwright):
+
+- Register a brand-new client account → Overview shows the 3-step “Get connected” checklist (live chat live, Connect WhatsApp, Connect Gmail) with no Netlify or developer instructions.
+- Clicking **Connect WhatsApp** deep-links to Integrations and auto-opens the guided modal with the workspace Callback URL, Verify token (copy buttons), credentials fields and “Verify & go live”; helper copy is plain-language.
+- Clicking **Connect Gmail** opens the 3-step Google App Password guide with links, email/App Password fields and a plain security note.
+- Verified no browser console errors, page errors or failed requests; screenshots: `docs/screenshots/onboarding.jpg`, `connect-whatsapp.jpg`, `connect-gmail.jpg`, `integrations.jpg`.
+- Modal portal fix verified: dialogs are now centered in the viewport with footer actions visible even on tall pages.
+
 Issues found during QA and fixed before the final run:
 - Auth session race after one-click demo/sign-in could bounce the first navigation back to `/login`; fixed with immediate session state in `AuthProvider` (and `/api/auth/me` now returns `{ user: null, workspaces: [] }` when signed out).
-- Pain Radar AI clustering under-covered conversations and could produce an oversized “Other” group; redesigned to ground membership in AI-assigned canonical issue keys, with deterministic previous-period counts, verified evidence and server-recomputed narrative/counts.
+- Pain Radar AI clustering under-covered conversations and could produce an oversized “Other” group; redesigned to ground membership in AI-assigned canonical issue keys, with deterministic per-period counts, verified evidence and server-recomputed narrative/counts.
 - Analytics team table overflow (CSAT column clipped), customer table overflow when the profile panel is open, long model names wrapping in Settings, integrations code snippet clipping, email wrapping in Team and the mobile composer sitting under Netlify’s free-plan badge were all corrected.
 - Large Pain Radar reports exceeded the synchronous Function window; all AI Radar refreshes now run in the Netlify Background Function with persisted progress and polling.
+- New-client connectors originally required Netlify environment variables (developer-facing). Replaced with per-workspace encrypted credential storage, guided in-app Connect modals, client-friendly onboarding and automatic Gmail import/scheduled sync.
+- Modal dialogs opened inside animated page containers could be centered relative to the whole page instead of the viewport; fixed by rendering modals through a React portal to `document.body`.
 
-## 3. Continuous deployment check
+## 4. Continuous deployment check
 
 - Netlify project `replydesk-819` linked to GitHub `ndiuel/replydesk` (branch `main`, build `npm run build`, publish `dist`, functions `netlify/functions`) via the Netlify GitHub App.
 - Pushing `f0386dd` and `242d4bd` to `main` triggered automatic Netlify production builds. The latest (`6b207e14a735b7b01f4223d5`, commit `242d4bd`, title “Add gitattributes for consistent line endings”) reached `state: ready` and became the published deploy.
 - `GET https://replydesk-819.netlify.app/api/health` after the Git-triggered deploy: `200`, `database: true`, `aiGateway.configured: true`, `runtime: netlify-functions`.
 
-## 4. Manual checks performed
+## 5. Manual checks performed
 
 - Health and root page after each deploy.
 - Demo one-click login and email/password login for owner, admin, agent and viewer.
@@ -104,9 +139,10 @@ Issues found during QA and fixed before the final run:
 - Cross-workspace direct API attempts (403 for lists, 404 for scoped records).
 - AI failure path: prior to switching the Radar workload to the Background Function with a fast model, failures surfaced as a clear error and the baseline report stayed available (no fake AI data).
 
-## 5. Not verified live (declared limitations)
+## 6. Not verified live (declared limitations)
 
-- Live WhatsApp Business Cloud API delivery and inbound webhook against Meta (no Meta credentials available). Adapter, signature verification and connection verification logic are implemented and unit-reviewed only by type-check/build.
-- Live email outbound/inbound against Resend (no Resend credentials available). Same caveat.
-- Scheduled Function (`weekly-radar-scheduled`) was type-checked and deployed as part of the 3-function bundle; its cron invocation was not waited for in production. Its logic only deletes expired sessions/invitations and writes baseline digest audit rows.
-- No load/stress testing was performed; public chat rate limiting is intentionally lightweight.
+- **Successful live Meta WhatsApp connection/delivery** (no real Meta credentials available). The in-app connect modal, Graph API verification call, error handling, per-channel verify-token handshake, signature-verification logic, encrypted vault and role restrictions were exercised; a real business number was not connected.
+- **Successful live Gmail IMAP login/import and SMTP send** (no real Gmail credentials available). The App Password guide, IMAP verification call and friendly failure handling, vault encryption, background sync trigger and role restrictions were exercised; a real mailbox was not connected. Gmail sync reads the INBOX (latest 30 on first import, re-checked every 5 minutes) rather than full Gmail history/all labels.
+- **Legacy Resend adapter** (env-based outbound/inbound generic webhook) was not verified against a live Resend account and is not the primary client flow.
+- **Scheduled Functions** (`weekly-radar-scheduled`, `email-sync-scheduled`) deployed successfully in the 5-function bundle; their cron invocations were not waited for in production. Logic is covered by type-check/build and shared sync functions.
+- No load/stress testing was performed; public chat rate limiting and Gmail polling are intentionally lightweight.

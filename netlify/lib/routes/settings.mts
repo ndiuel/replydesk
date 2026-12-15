@@ -3,6 +3,7 @@ import { query, queryOne } from "../db.mts";
 import { audit, createSession, hashPassword, requireRole, requireUser, requireWorkspace, validatePassword, verifyPassword } from "../auth.mts";
 import { isAiConfigured, aiModel } from "../ai.mts";
 import { emailMissingEnv, whatsappMissingEnv } from "../channels.mts";
+import { isConnectorVaultConfigured } from "../crypto.mts";
 import type { RouteInput } from "./types.mts";
 
 function validTimezone(tz: string): boolean {
@@ -36,6 +37,7 @@ export async function handleSettingsRoutes(input: RouteInput): Promise<Response 
         aiRadarModel: aiModel("pain_radar"),
         whatsappConfigured: whatsappMissingEnv().length === 0,
         emailConfigured: emailMissingEnv().length === 0,
+        connectorsReady: isConnectorVaultConfigured(),
         demoWorkspace: Boolean(ctx.workspace.settings?.demo_workspace),
         runtime: "Netlify Functions · Netlify Database · Netlify AI Gateway",
       },
@@ -95,6 +97,7 @@ export async function handleSettingsRoutes(input: RouteInput): Promise<Response 
       aiConfigured: isAiConfigured(),
       aiModel: aiModel(),
       aiRadarModel: aiModel("pain_radar"),
+      connectorsReady: isConnectorVaultConfigured(),
       databaseConnected: true,
       counts,
       lastAiRun: lastAiRun ?? null,

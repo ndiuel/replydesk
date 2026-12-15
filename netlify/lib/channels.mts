@@ -1,6 +1,9 @@
 import { createHmac } from "node:crypto";
 import { ApiError, safeEqual } from "./http.mts";
 import { query, queryOne } from "./db.mts";
+import { loadChannelCredentials } from "./channel-credentials.mts";
+import { upsertConversationForInbound } from "./inbound.mts";
+import { sendGmailReply } from "./gmail.mts";
 
 export interface ChannelRow {
   id: string;
@@ -17,8 +20,10 @@ export interface DeliveryResult {
   delivery_mode: "live" | "simulated";
   provider_message_id?: string | null;
   note: string;
+  metadata?: Record<string, unknown>;
 }
 
+/** Legacy environment-based connector helpers (kept for deployments that still use Netlify env credentials). */
 export function whatsappMissingEnv(): string[] {
   const required = ["WHATSAPP_ACCESS_TOKEN", "WHATSAPP_PHONE_NUMBER_ID", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN"];
   return required.filter((k) => !process.env[k]);
@@ -36,8 +41,10 @@ function digitsOnly(phone: string): string {
 /**
  * Deliver an agent reply through the channel adapter.
  * - website live chat: persisted as `live`; the public chat page polls and renders it.
- * - WhatsApp / email: live only when the channel is verified AND provider env vars exist.
- * - everything else is honestly labelled `simulated` (no external message is sent).
+ * - WhatsApp: connected channel credentials (encrypted per workspace) → Meta Graph API.
+ * - Gmail / Google Workspace: connected mailbox credentials → Gmail SMTP, threaded in Gmail.
+ * - legacy Resend: environment credentials (for self-hosted deployments that still configure them).
+ * - demo connectors are honestly labelled `simulated` — no external message is sent.
  */
 export async function deliverAgentMessage(input: {
   channel: ChannelRow;
@@ -56,16 +63,18 @@ export async function deliverAgentMessage(input: {
   }
 
   if (channel.channel_type === "whatsapp") {
-    if (whatsappMissingEnv().length > 0) {
-      throw new ApiError(503, "channel_not_configured", "WhatsApp is marked connected but its Netlify environment variables are missing.");
+    const creds = await loadChannelCredentials<{ access_token?: string; app_secret?: string }>(channel.workspace_id, channel.id);
+    const token = creds?.access_token || process.env.WHATSAPP_ACCESS_TOKEN;
+    const phoneNumberId = channel.config?.phone_number_id || process.env.WHATSAPP_PHONE_NUMBER_ID;
+    if (!token || !phoneNumberId) {
+      throw new ApiError(409, "whatsapp_not_connected", "WhatsApp needs to be reconnected before replies can be sent.");
     }
     if (!customer.phone) throw new ApiError(400, "missing_phone", "This customer has no phone number for WhatsApp delivery.");
     const version = process.env.WHATSAPP_API_VERSION || "v21.0";
-    const phoneNumberId = channel.config?.phone_number_id || process.env.WHATSAPP_PHONE_NUMBER_ID;
     const res = await fetch(`https://graph.facebook.com/${version}/${encodeURIComponent(phoneNumberId)}/messages`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
+        Authorization: `Bearer ${token}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
@@ -79,21 +88,50 @@ export async function deliverAgentMessage(input: {
     const payload: any = await res.json().catch(() => ({}));
     if (!res.ok) {
       console.error("[replydesk] WhatsApp send failed", res.status, payload?.error?.code, payload?.error?.message);
-      throw new ApiError(502, "whatsapp_send_failed", "WhatsApp rejected the message. Check the 24-hour messaging window and your WhatsApp credentials.");
+      throw new ApiError(502, "whatsapp_send_failed", "WhatsApp rejected the message. Check the 24-hour messaging window and that the number is still connected.");
     }
     return {
       delivery_mode: "live",
       provider_message_id: payload?.messages?.[0]?.id ?? null,
       note: "Sent through WhatsApp Business Cloud API.",
+      metadata: { provider: "whatsapp" },
     };
   }
 
   if (channel.channel_type === "email") {
-    if (emailMissingEnv().length > 0) {
-      throw new ApiError(503, "channel_not_configured", "Email is marked connected but its Netlify environment variables are missing.");
-    }
     if (!customer.email) throw new ApiError(400, "missing_email", "This customer has no email address.");
     const subject = /^re:/i.test(conversation.subject) ? conversation.subject : `Re: ${conversation.subject}`;
+
+    // Gmail / Google Workspace mailbox connected inside ReplyDesk (encrypted app password, IMAP + SMTP).
+    if (channel.config?.provider === "gmail") {
+      const lastInbound = await queryOne<any>(
+        `SELECT metadata->>'rfc_message_id' AS rfc_message_id
+           FROM messages
+          WHERE conversation_id = $1 AND workspace_id = $2 AND sender_type = 'customer'
+            AND metadata ? 'rfc_message_id'
+          ORDER BY sent_at DESC, id DESC LIMIT 1`,
+        [conversation.id, channel.workspace_id],
+      );
+      const sent = await sendGmailReply({
+        workspaceId: channel.workspace_id,
+        channelId: channel.id,
+        to: customer.email,
+        subject,
+        text: content,
+        inReplyTo: lastInbound?.rfc_message_id || null,
+      });
+      return {
+        delivery_mode: "live",
+        provider_message_id: sent.messageId,
+        note: "Sent through Gmail SMTP and threaded in the connected Gmail mailbox.",
+        metadata: { provider: "gmail", rfc_message_id: sent.messageId },
+      };
+    }
+
+    // Legacy Resend adapter for deployments configured through environment variables.
+    if (emailMissingEnv().length > 0) {
+      throw new ApiError(409, "email_not_connected", "Email needs to be reconnected before replies can be sent.");
+    }
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: {
@@ -110,9 +148,9 @@ export async function deliverAgentMessage(input: {
     const payload: any = await res.json().catch(() => ({}));
     if (!res.ok) {
       console.error("[replydesk] Email send failed", res.status, payload?.message || payload?.name);
-      throw new ApiError(502, "email_send_failed", "The email provider rejected the message. Check EMAIL_FROM and your Resend domain configuration.");
+      throw new ApiError(502, "email_send_failed", "The email provider rejected the message. Check the connected mailbox settings.");
     }
-    return { delivery_mode: "live", provider_message_id: payload?.id ?? null, note: "Sent through the Resend email adapter." };
+    return { delivery_mode: "live", provider_message_id: payload?.id ?? null, note: "Sent through the Resend email adapter.", metadata: { provider: "resend" } };
   }
 
   return { delivery_mode: "simulated", note: "No live adapter is available for this channel." };
@@ -126,62 +164,12 @@ function normalizeSubject(subject: string): string {
   return (subject || "(no subject)").replace(/^(re|fw|fwd):\s*/i, "").trim().slice(0, 180) || "(no subject)";
 }
 
-async function upsertConversationForInbound(input: {
-  workspaceId: string;
-  channelId: string;
-  customerId: string;
-  subject: string;
-  content: string;
-  providerMessageId?: string | null;
-  extra?: Record<string, unknown>;
-}): Promise<{ conversationId: string; created: boolean }> {
-  const existing = await queryOne<any>(
-    `SELECT id, subject FROM conversations
-      WHERE workspace_id = $1 AND customer_id = $2 AND channel_id = $3 AND status IN ('open', 'pending')
-      ORDER BY last_message_at DESC LIMIT 1`,
-    [input.workspaceId, input.customerId, input.channelId],
-  );
-  let conversationId: string;
-  let created = false;
-  if (existing) {
-    conversationId = existing.id;
-    await query(
-      `UPDATE conversations
-          SET unread_count = unread_count + 1, last_message_at = NOW(), updated_at = NOW(), is_demo_data = FALSE
-        WHERE id = $1 AND workspace_id = $2`,
-      [conversationId, input.workspaceId],
-    );
-  } else {
-    created = true;
-    const row = await queryOne<any>(
-      `INSERT INTO conversations (workspace_id, customer_id, channel_id, status, priority, subject, unread_count, is_demo_data, created_at, updated_at, last_message_at)
-       VALUES ($1, $2, $3, 'open', 'medium', $4, 1, FALSE, NOW(), NOW(), NOW()) RETURNING id`,
-      [input.workspaceId, input.customerId, input.channelId, input.subject],
-    );
-    conversationId = row.id;
-  }
-  await query(
-    `INSERT INTO messages (conversation_id, workspace_id, sender_type, content, message_type, delivery_mode, sent_at, metadata)
-     VALUES ($1, $2, 'customer', $3, 'text', 'inbound', NOW(), $4::jsonb)`,
-    [conversationId, input.workspaceId, input.content.slice(0, 6000), JSON.stringify({ provider_message_id: input.providerMessageId ?? null, ...(input.extra ?? {}) })],
-  );
-  if (created) {
-    await query(
-      `UPDATE conversations SET unread_count = 1, last_message_at = NOW(), updated_at = NOW() WHERE id = $1 AND workspace_id = $2`,
-      [conversationId, input.workspaceId],
-    );
-  }
-  return { conversationId, created };
-}
-
-/** POST /api/webhooks/whatsapp — Meta WhatsApp Cloud API webhook. */
+/**
+ * POST /api/webhooks/whatsapp — Meta WhatsApp Cloud API webhook.
+ * Each connected workspace channel stores its own encrypted app secret and access token.
+ * The signature is verified with the app secret belonging to the phone_number_id in the payload.
+ */
 export async function handleWhatsAppWebhook(req: Request, rawBody: string): Promise<Response> {
-  const appSecret = process.env.WHATSAPP_APP_SECRET;
-  if (!appSecret) return Response.json({ error: "WhatsApp webhook is not configured on this deployment." }, { status: 503 });
-  const signature = req.headers.get("x-hub-signature-256") || "";
-  const expected = `sha256=${createHmac("sha256", appSecret).update(rawBody).digest("hex")}`;
-  if (!safeEqual(signature, expected)) return Response.json({ error: "Invalid signature." }, { status: 401 });
-
   let body: any;
   try {
     body = JSON.parse(rawBody);
@@ -189,18 +177,45 @@ export async function handleWhatsAppWebhook(req: Request, rawBody: string): Prom
     return Response.json({ error: "Invalid JSON." }, { status: 400 });
   }
 
+  const phoneIds = new Set<string>();
+  for (const entry of body?.entry ?? []) {
+    for (const change of entry?.changes ?? []) {
+      const phoneId = change?.value?.metadata?.phone_number_id;
+      if (phoneId) phoneIds.add(String(phoneId));
+    }
+  }
+  if (phoneIds.size === 0) return Response.json({ received: true, processed: 0 });
+
+  const channelByPhone = new Map<string, ChannelRow>();
+  let appSecret: string | null = null;
+  for (const phoneId of phoneIds) {
+    const channel = await queryOne<ChannelRow>(
+      `SELECT * FROM channels
+        WHERE channel_type = 'whatsapp' AND connection_status = 'connected' AND config->>'phone_number_id' = $1
+        LIMIT 1`,
+      [phoneId],
+    );
+    if (!channel) continue;
+    channelByPhone.set(phoneId, channel);
+    if (!appSecret) {
+      const creds = await loadChannelCredentials<{ app_secret?: string }>(channel.workspace_id, channel.id);
+      appSecret = creds?.app_secret || process.env.WHATSAPP_APP_SECRET || null;
+    }
+  }
+  // Unknown / disconnected numbers are acknowledged with 200 so Meta does not retry forever.
+  if (channelByPhone.size === 0) return Response.json({ received: true, processed: 0 });
+  if (!appSecret) return Response.json({ error: "WhatsApp webhook is not configured for this number." }, { status: 503 });
+
+  const signature = req.headers.get("x-hub-signature-256") || "";
+  const expected = `sha256=${createHmac("sha256", appSecret).update(rawBody).digest("hex")}`;
+  if (!safeEqual(signature, expected)) return Response.json({ error: "Invalid signature." }, { status: 401 });
+
   let processed = 0;
   for (const entry of body?.entry ?? []) {
     for (const change of entry?.changes ?? []) {
       const value = change?.value;
-      const phoneNumberId = value?.metadata?.phone_number_id;
-      if (!phoneNumberId) continue;
-      const channel = await queryOne<ChannelRow>(
-        `SELECT * FROM channels
-          WHERE channel_type = 'whatsapp' AND connection_status = 'connected' AND config->>'phone_number_id' = $1
-          LIMIT 1`,
-        [String(phoneNumberId)],
-      );
+      const phoneNumberId = String(value?.metadata?.phone_number_id || "");
+      const channel = channelByPhone.get(phoneNumberId);
       if (!channel) continue;
       const contactByWaId = new Map<string, string>();
       for (const contact of value?.contacts ?? []) contactByWaId.set(String(contact?.wa_id), contact?.profile?.name || "WhatsApp customer");
@@ -221,6 +236,7 @@ export async function handleWhatsAppWebhook(req: Request, rawBody: string): Prom
           );
         }
         const text = String(msg.text.body).slice(0, 4000);
+        const sentAt = msg.timestamp ? new Date(Number(msg.timestamp) * 1000) : null;
         await upsertConversationForInbound({
           workspaceId: channel.workspace_id,
           channelId: channel.id,
@@ -228,7 +244,8 @@ export async function handleWhatsAppWebhook(req: Request, rawBody: string): Prom
           subject: text.length > 70 ? `${text.slice(0, 67)}…` : text,
           content: text,
           providerMessageId: msg.id ?? null,
-          extra: { channel: "whatsapp" },
+          sentAt: sentAt && !Number.isNaN(sentAt.getTime()) ? sentAt : null,
+          extra: { channel: "whatsapp", wa_message_id: msg.id ?? null, from },
         });
         processed++;
       }
@@ -249,7 +266,7 @@ function extractEmailAddress(input: unknown): { email: string; name: string } {
   return { email, name };
 }
 
-/** POST /api/webhooks/email — signed JSON inbound email webhook. */
+/** POST /api/webhooks/email — signed JSON inbound email webhook (legacy Resend/forwarding adapter). */
 export async function handleEmailWebhook(req: Request, rawBody: string): Promise<Response> {
   const secret = process.env.EMAIL_WEBHOOK_SECRET;
   if (!secret) return Response.json({ error: "Email webhook is not configured on this deployment." }, { status: 503 });
@@ -273,7 +290,7 @@ export async function handleEmailWebhook(req: Request, rawBody: string): Promise
   for (const addr of recipientEmails) {
     channel = await queryOne<ChannelRow>(
       `SELECT * FROM channels
-        WHERE channel_type = 'email' AND connection_status = 'connected' AND lower(config->>'inbound_address') = $1
+        WHERE channel_type = 'email' AND connection_status = 'connected' AND config->>'provider' IS DISTINCT FROM 'gmail' AND lower(config->>'inbound_address') = $1
         LIMIT 1`,
       [addr],
     );
@@ -281,7 +298,7 @@ export async function handleEmailWebhook(req: Request, rawBody: string): Promise
   }
   if (!channel && fallbackAddress && recipientEmails.includes(fallbackAddress)) {
     channel = await queryOne<ChannelRow>(
-      `SELECT * FROM channels WHERE channel_type = 'email' AND connection_status = 'connected' AND lower(config->>'inbound_address') = $1 LIMIT 1`,
+      `SELECT * FROM channels WHERE channel_type = 'email' AND connection_status = 'connected' AND config->>'provider' IS DISTINCT FROM 'gmail' AND lower(config->>'inbound_address') = $1 LIMIT 1`,
       [fallbackAddress],
     );
   }
